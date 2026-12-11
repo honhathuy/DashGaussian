@@ -105,15 +105,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         depth_map = depth_maps[viewpoint_cam.image_name]
         depth_map = torch.from_numpy(depth_map).to("cuda")
         if render_scale > 1:
-            pool_kernel_size = render_scale
-            # Reshape depth map for PyTorch's pooling functions: [N, C, H, W]
-            depth_tensor = depth_map.unsqueeze(0).unsqueeze(0)
-            min_pool = nn.MaxPool2d(kernel_size=pool_kernel_size, stride=pool_kernel_size)
-            depth_map = -min_pool(-depth_tensor)
-            depth_map = depth_map.squeeze()
             # resize ground-truth image
             gt_image = torch.nn.functional.interpolate(gt_image[None], scale_factor=1/render_scale, mode="bilinear", 
                                                        recompute_scale_factor=True, antialias=True)[0]
+            # resize metric depth map to match gt_image resolution
+            depth_map = torch.nn.functional.interpolate(depth_map.unsqueeze(0).unsqueeze(0),
+                                                        size=gt_image.shape[-2:], mode="nearest").squeeze()
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, render_size=gt_image.shape[-2:])
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 

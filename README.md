@@ -73,3 +73,21 @@ The average of rendering quality metrics, number of Gaussian primitives in the o
   year      = {2025}
 }
 ```
+
+## Thesis Implementation Notes (DashGS + Direct Primitive Sampling)
+
+This fork implements the **DashGS + Direct Primitive Sampling (DPS)** variant described in Chapter 3 (Section 3.4) of the thesis.
+
+### Prerequisites
+Download the Depth Anything V2 ViT-Large checkpoint into:
+```bash
+utils/Depth_Anything_V2/checkpoints/depth_anything_v2_vitl.pth
+```
+
+### Running DashGS + DPS
+```bash
+python train_dash_depth.py -s <PATH_TO_SCENE> -m <OUTPUT_PATH> --eval --iterations 30000 --densify_until_iter 25000
+python render.py -m <OUTPUT_PATH> --iteration 30000 --skip_train
+python metrics.py --model_paths <OUTPUT_PATH>
+```
+See `DashDepthSampling.ipynb` for the full Colab run logs across benchmarks.

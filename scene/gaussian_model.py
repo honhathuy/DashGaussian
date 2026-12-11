@@ -609,9 +609,14 @@ class GaussianModel:
         # --- 2. Unproject to 3D and Transform ---
         scaled_depth_map = raw_depth_map * global_depth_scale
         depth_values = scaled_depth_map[y_coords, x_coords]
+        valid_depth_mask = depth_values > 0
+        if not valid_depth_mask.any():
+            return
+        y_coords = y_coords[valid_depth_mask]
+        x_coords = x_coords[valid_depth_mask]
+        depth_values = depth_values[valid_depth_mask]
 
-        image_height = camera.image_height
-        image_width = camera.image_width
+        image_height, image_width = input_image.shape[-2:]
         # The principal point is the center of the image
         cx = image_width / 2.0
         cy = image_height / 2.0
@@ -624,11 +629,10 @@ class GaussianModel:
         y_cam = (y_coords - cy) * depth_values / fy
         pts_camera_frame = torch.stack([x_cam, y_cam, depth_values], dim=-1)
 
-        # Transform from camera coordinates to world coordinates
-        # Assumes camera.R and camera.T are Cam-to-World transformation
-        R = torch.from_numpy(camera.R).float().to(device)
-        T = torch.from_numpy(camera.T).float().to(device)
-        new_xyz = pts_camera_frame @ R + T
+        # Transform from camera coordinates to world coordinates using world_view_transform.inverse()
+        pts_cam_hom = torch.cat([pts_camera_frame, torch.ones((len(pts_camera_frame), 1), device=device)], dim=-1)
+        c2w = camera.world_view_transform.inverse().to(device)
+        new_xyz = (pts_cam_hom @ c2w)[:, :3]
 
         # --- 3. Initialize Primitive Attributes ---
         # Scale
@@ -646,7 +650,7 @@ class GaussianModel:
         # Color (from input image)
         new_rgb = input_image.permute(1, 2, 0)[y_coords, x_coords]
         # Convert to spherical harmonics (DC term)
-        new_features_dc = 0.28209 * (new_rgb - 0.5)
+        new_features_dc = RGB2SH(new_rgb)
         # Extra SH features (initialize as zeros)
         new_features_rest = torch.zeros((len(new_xyz), (self.sh_degree + 1)**2 - 1, 3), device=device)
 
@@ -658,13 +662,6 @@ class GaussianModel:
             "features_dc": new_features_dc.unsqueeze(1),
             "features_rest": new_features_rest
         }
-
-        self._xyz = torch.cat([self._xyz, new_primitives["xyz"]], dim=0)
-        self._scaling = torch.cat([self._scaling, new_primitives["scaling"]], dim=0)
-        self._rotation = torch.cat([self._rotation, new_primitives["rotation"]], dim=0)
-        self._opacity = torch.cat([self._opacity, new_primitives["opacity"]], dim=0)
-        self._features_dc = torch.cat([self._features_dc, new_primitives["features_dc"]], dim=0)
-        self._features_rest = torch.cat([self._features_rest, new_primitives["features_rest"]], dim=0)
 
         self.densification_postfix(
             new_primitives["xyz"],

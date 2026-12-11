@@ -14,8 +14,9 @@ from read_write_model import *
 
 def get_scale_for_single_image(image_key, cameras, images, points3d, mono_depth_map):
     """
-    Calculates the scale factor for a single image by comparing COLMAP points
-    to a provided monocular depth map.
+    Calculates the (scale, offset) factors for a single image by comparing
+    COLMAP inverse depths (1 / Z) to a provided monocular inverse-depth map
+    (e.g., DepthAnythingV2).
     """
     image_meta = images[image_key]
     camera_meta = cameras[image_meta.camera_id]
@@ -65,31 +66,39 @@ def get_scale_for_single_image(image_key, cameras, images, points3d, mono_depth_
         borderMode=cv2.BORDER_REPLICATE
     ).flatten()
 
-    # Filter for valid depth pairs (both must be positive)
+    # Filter for valid depth pairs (COLMAP depth > 0; mono inverse depth >= 0)
     valid_depth_mask = (colmap_depths > 0) & (mono_depths_at_keypoints > 0)
     
     if valid_depth_mask.sum() < 10:
         return None # Not enough corresponding points to be reliable
 
-    colmap_depths = colmap_depths[valid_depth_mask]
-    mono_depths_at_keypoints = mono_depths_at_keypoints[valid_depth_mask]
+    inv_colmap_depths = 1.0 / colmap_depths[valid_depth_mask]
+    mono_invdepths = mono_depths_at_keypoints[valid_depth_mask]
     
-    # Use median to find a robust ratio, avoiding outliers
-    scale = np.median(colmap_depths) / np.median(mono_depths_at_keypoints)
+    # Align inverse depth (disparity) with scale and offset using median & MAD
+    t_colmap = np.median(inv_colmap_depths)
+    s_colmap = np.mean(np.abs(inv_colmap_depths - t_colmap))
+
+    t_mono = np.median(mono_invdepths)
+    s_mono = np.mean(np.abs(mono_invdepths - t_mono))
+
+    if s_mono <= 1e-8 or (inv_colmap_depths.max() - inv_colmap_depths.min()) <= 1e-3:
+        return None
+
+    scale = s_colmap / s_mono
+    offset = t_colmap - t_mono * scale
     
-    return scale
+    return scale, offset
 
 
 def calculate_global_depth_scale(base_dir):
     """
-    Calculates a single global depth scale for the entire dataset.
-    
-    Args:
-        colmap_data: The object containing cameras, images, and points3D from COLMAP.
-        image_dir: The directory where your input images are stored.
+    Computes per-image aligned metric depth maps (in COLMAP scale) from
+    DepthAnythingV2's inverse-depth predictions.
     
     Returns:
-        A single float representing the global depth scale.
+        (1.0, depth_maps): scale factor (1.0 since depth_maps are already aligned)
+        and a dict mapping image_name -> metric depth map [H, W] float32.
     """
 
     cam_intrinsics, images_metas, points3d = read_model(os.path.join(base_dir, "sparse", "0"), ext=f".bin")
@@ -107,26 +116,27 @@ def calculate_global_depth_scale(base_dir):
     depth_model.load_state_dict(torch.load(f'utils/Depth_Anything_V2/checkpoints/depth_anything_v2_{encoder}.pth', map_location='cpu'))
     depth_model = depth_model.to('cuda').eval()
 
-    print("Calculating global depth scale...")
+    print("Calculating aligned depth maps...")
     
     all_scales = []
-    depth_maps = {}
+    all_offsets = []
+    raw_invdepth_maps = {}
+    per_image_params = {}
     
     # 2. Loop through all images registered in COLMAP
     for image_key in tqdm(images_metas.keys(), desc="Processing images for depth scale"):
         image_name = images_metas[image_key].name
         image_path = f"{base_dir}/images/{image_name}"
         
-        # Load the image
+        # Load the image (infer_image expects BGR from cv2.imread)
         image = cv2.imread(image_path)
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-        # 3. Call DepthAnythingV2 to get the depth map
-        mono_depth_map = depth_model.infer_image(image)
-        depth_maps[image_name] = mono_depth_map.astype(np.float32)
+        # 3. Call DepthAnythingV2 to get the inverse-depth (disparity) map
+        mono_depth_map = depth_model.infer_image(image).astype(np.float32)
+        raw_invdepth_maps[image_name] = mono_depth_map
 
-        # 4. Get the scale for this single image using our helper
-        scale = get_scale_for_single_image(
+        # 4. Fit scale & offset for this single image
+        params = get_scale_for_single_image(
             image_key,
             cam_intrinsics,
             images_metas,
@@ -134,18 +144,28 @@ def calculate_global_depth_scale(base_dir):
             mono_depth_map
         )
         
-        if scale is not None and scale > 0:
+        if params is not None and params[0] > 0:
+            scale, offset = params
             all_scales.append(scale)
+            all_offsets.append(offset)
+            per_image_params[image_name] = (scale, offset)
 
     if not all_scales:
         raise RuntimeError("Could not compute depth scale. Check COLMAP and depth data.")
 
-    # 5. Calculate the median of all scales for a robust global value
-    global_scale = np.median(all_scales)
-    
-    print(f"Computed global depth scale: {global_scale}")
-    return global_scale, depth_maps
+    # Fallback global median parameters for views with too few COLMAP points
+    fallback_scale = float(np.median(all_scales))
+    fallback_offset = float(np.median(all_offsets))
 
+    # 5. Convert each image's aligned inverse depth to metric depth Z
+    depth_maps = {}
+    for image_name, mono_invdepth in raw_invdepth_maps.items():
+        scale, offset = per_image_params.get(image_name, (fallback_scale, fallback_offset))
+        aligned_invdepth = mono_invdepth * scale + offset
+        valid_inv = aligned_invdepth > 1e-4
+        metric_depth = np.zeros_like(aligned_invdepth, dtype=np.float32)
+        metric_depth[valid_inv] = 1.0 / aligned_invdepth[valid_inv]
+        depth_maps[image_name] = metric_depth
 
-# global_scale, _ = calculate_global_depth_scale('E:\\Learning\\hcmus\\computer_vision\\3DGS\DashGaussian\\Dataset\\train')
-# print(global_scale)
+    print(f"Computed median inverse-depth scale: {fallback_scale}, offset: {fallback_offset}")
+    return 1.0, depth_maps
